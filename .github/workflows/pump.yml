@@ -1,0 +1,102 @@
+name: Build and publish pump APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'pump-source.zip'
+      - 'pump-source.tar.xz.b64'
+      - 'pubspec.yaml'
+      - '.github/workflows/pump.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: pump-android
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.7'
+          channel: stable
+          cache: true
+      - name: Generate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter create --no-pub --platforms=android --org com.pumpmanager --project-name pump "${RUNNER_TEMP}/pump"
+          PROJECT="${RUNNER_TEMP}/pump"
+          rm -rf "$PROJECT/lib"
+          if [ -f lib/main.dart ]; then
+            cp -R lib "$PROJECT/lib"
+          elif [ -f pump-source.zip ]; then
+            unzip -q pump-source.zip -d "$PROJECT"
+          else
+            base64 -d pump-source.tar.xz.b64 | tar -xJ -C "$PROJECT"
+          fi
+          test -f "$PROJECT/lib/main.dart"
+          if [ -f pubspec.yaml ]; then
+            cp pubspec.yaml "$PROJECT/pubspec.yaml"
+          else
+            cat > "$PROJECT/pubspec.yaml" <<'YAML'
+          name: pump
+          description: Pump management application
+          publish_to: none
+          version: 1.0.0+1
+          environment:
+            sdk: '>=3.8.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            flutter_localizations:
+              sdk: flutter
+            get: ^4.7.2
+            google_fonts: ^6.2.1
+            intl: any
+            font_awesome_flutter: ^10.8.0
+            sqflite: ^2.4.2
+            path_provider: ^2.1.5
+            permission_handler: ^12.0.1
+            url_launcher: ^6.3.1
+          flutter:
+            uses-material-design: true
+          YAML
+          fi
+          python3 - "$PROJECT" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          p = root / 'android/app/src/main/AndroidManifest.xml'
+          s = p.read_text()
+          s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.SEND_SMS"/>\n    <application', 1)
+          s = s.replace('<queries>', '<queries>\n        <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="sms"/></intent>\n        <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="sms"/></intent>')
+          p.write_text(s)
+          p = root / 'lib/main.dart'
+          s = p.read_text()
+          s = s.replace("title: 'مدير البمبة'", "title: 'pump'")
+          p.write_text(s)
+          p = root / 'lib/models/database_helper.dart'
+          if p.exists():
+              s = p.read_text().replace('void _onCreate(Database db, int version) async', 'Future<void> _onCreate(Database db, int version) async')
+              p.write_text(s)
+          PY
+          cd "$PROJECT"
+          flutter pub get
+          flutter build apk --release --build-name=1.0.0 --build-number="${GITHUB_RUN_NUMBER}"
+          cp build/app/outputs/flutter-apk/app-release.apk "${GITHUB_WORKSPACE}/pump.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pump-apk
+          path: pump.apk
+      - name: Publish installable APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "pump-v1.0.${GITHUB_RUN_NUMBER}" pump.apk --title "pump 1.0.${GITHUB_RUN_NUMBER}" --notes "Android APK; initial testing build with default signing." --latest --target "$GITHUB_SHA"
